@@ -14,3 +14,5 @@ build/
 *.patch
 /*.json
 /cali.bin
+
+**/__pycache__

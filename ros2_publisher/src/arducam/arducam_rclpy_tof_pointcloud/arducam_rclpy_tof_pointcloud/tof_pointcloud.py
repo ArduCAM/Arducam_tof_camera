@@ -27,6 +27,8 @@ class TOFPublisher(Node):
     def __init__(self, options: Option):
         super().__init__("arducam")
 
+        self.fps = int(self.declare_parameter('fps', 10).value)
+
         tof = self.__init_camera(options)
         if tof is None:
             raise Exception("Failed to initialize camera")
@@ -45,10 +47,24 @@ class TOFPublisher(Node):
         self.header.frame_id = "map"
         self.points = None
         self.running_ = True
-        self.timer_ = self.create_timer(1 / 30, self.update)
+        self.timer_ = self.create_timer(1 / self.fps, self.update)
+        self.next_frame = True
         self.process_point_cloud_thr = Thread(
             target=self.__generateSensorPointCloud, daemon=True
         )
+
+        self.fx = self.tof_.getControl(Control.INTRINSIC_FX) / 100
+        self.fy = self.tof_.getControl(Control.INTRINSIC_FY) / 100
+
+        # Calculate x and y coordinates
+        u = np.arange(self.width_)
+        v = np.arange(self.height_)
+        u, v = np.meshgrid(u, v)
+
+        # Calculate point cloud coordinates
+        self.pre_x_ = (u - self.width_ / 2) / self.fx
+        self.pre_y_ = (v - self.height_ / 2) / self.fy
+
         self.process_point_cloud_thr.start()
 
     def __init_camera(self, options: Option):
@@ -90,39 +106,35 @@ class TOFPublisher(Node):
         while self.running_:
             frame = self.tof_.requestFrame(200)
             if frame is not None and isinstance(frame, DepthData):
-                self.fx = self.tof_.getControl(Control.INTRINSIC_FX) / 100
-                self.fy = self.tof_.getControl(Control.INTRINSIC_FY) / 100
-                depth_buf = frame.depth_data
-                confidence_buf = frame.confidence_data
+                if self.next_frame:
+                    depth_buf = frame.depth_data
+                    confidence_buf = frame.confidence_data
 
-                depth_buf[confidence_buf < 30] = 0
+                    depth_buf[confidence_buf < 30] = 0
 
-                self.depth_msg_.data = depth_buf.flatten() / 1000
+                    self.depth_msg_.data = depth_buf.flatten() / 1000
 
-                # Convert depth values ​​from millimeters to meters
-                z = depth_buf / 1000.0
-                z[z <= 0] = np.nan  # Handling invalid depth values
+                    # Convert depth values ​​from millimeters to meters
+                    z = depth_buf / 1000.0
+                    z[z <= 0] = np.nan  # Handling invalid depth values
 
-                # Calculate x and y coordinates
-                u = np.arange(self.width_)
-                v = np.arange(self.height_)
-                u, v = np.meshgrid(u, v)
+                    x = self.pre_x_ * z
+                    y = self.pre_y_ * z
 
-                # Calculate point cloud coordinates
-                x = (u - self.width_ / 2) * z / self.fx
-                y = (v - self.height_ / 2) * z / self.fy
+                    # Combined point cloud
+                    points = np.stack((x, y, z), axis=-1)
+                    self.points = points[
+                        ~np.isnan(points).any(axis=-1)
+                    ]  # Filter invalid points
 
-                # Combined point cloud
-                points = np.stack((x, y, z), axis=-1)
-                self.points = points[
-                    ~np.isnan(points).any(axis=-1)
-                ]  # Filter invalid points
+                    self.next_frame = False
 
                 self.tof_.releaseFrame(frame)
 
     def update(self):
         # self.__generateSensorPointCloud()
         if self.points is None:
+            self.next_frame = True
             return
         self.header.stamp = self.get_clock().now().to_msg()
 
@@ -130,6 +142,7 @@ class TOFPublisher(Node):
 
         self.publisher_.publish(pc2_msg_)
         self.publisher_depth_.publish(self.depth_msg_)
+        self.next_frame = True
 
     def stop(self):
         self.running_ = False
